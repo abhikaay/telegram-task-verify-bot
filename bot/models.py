@@ -190,3 +190,13 @@ class ClickRecord:
     target_url: str
     shown_at: datetime
     clicked_at: datetime | None = None
+
+
+@dataclass
+class BotUser:
+    user_id: int
+    username: str | None = None
+    first_name: str = ""
+    is_blocked: bool = False
+    joined_at: datetime | None = None
+    last_seen_at: datetime | None = None

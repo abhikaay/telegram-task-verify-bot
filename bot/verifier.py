@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from bot.models import ClickRecord, TaskItem, ensure_utc, utcnow
+from bot.texts import TEXT_DEF_MAP, render_template
 
 VALID_MEMBER_STATUSES = frozenset({"member", "administrator", "creator"})
 
@@ -21,15 +22,19 @@ def evaluate_link_task(
     click_record: ClickRecord | None,
     require_redirect_click: bool,
     now: datetime | None = None,
+    not_opened_text: str | None = None,
+    wait_more_template: str | None = None,
 ) -> TaskCheckResult:
     """Verify whether a user clicked and waited long enough for an external/bot link task."""
     current_time = ensure_utc(now) or utcnow()
+    not_opened = not_opened_text or TEXT_DEF_MAP["not_opened_text"].default
+    wait_tpl = wait_more_template or TEXT_DEF_MAP["wait_more_text"].default
 
     if click_record is None:
         return TaskCheckResult(
             task=task,
             passed=False,
-            reason="Tap the task button first and complete the instructions.",
+            reason=not_opened,
         )
 
     if require_redirect_click:
@@ -38,7 +43,7 @@ def evaluate_link_task(
             return TaskCheckResult(
                 task=task,
                 passed=False,
-                reason="Not opened yet. Tap the task button above first.",
+                reason=not_opened,
             )
         reference_time = clicked_at
     else:
@@ -51,7 +56,7 @@ def evaluate_link_task(
         return TaskCheckResult(
             task=task,
             passed=False,
-            reason=f"Please complete the task and wait {remaining}s more.",
+            reason=render_template(wait_tpl, seconds=remaining),
         )
 
     return TaskCheckResult(task=task, passed=True, reason="Completed")
@@ -62,6 +67,7 @@ def evaluate_channel_task(
     member_status: str | None,
     is_restricted_member: bool = False,
     error_note: str | None = None,
+    not_joined_text: str | None = None,
 ) -> TaskCheckResult:
     """Verify Telegram channel/group membership status from getChatMember."""
     if error_note:
@@ -77,5 +83,5 @@ def evaluate_channel_task(
     return TaskCheckResult(
         task=task,
         passed=False,
-        reason="You haven't joined yet. Join using the button above, then verify.",
+        reason=not_joined_text or TEXT_DEF_MAP["not_joined_text"].default,
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 from typing import Any
@@ -11,7 +12,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import Forbidden, RetryAfter, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -33,6 +34,7 @@ from bot.models import (
     parse_label_and_url,
 )
 from bot.storage import StorageBackend
+from bot.texts import TEXT_DEF_MAP, TEXT_DEFINITIONS, render_template
 from bot.verifier import evaluate_channel_task, evaluate_link_task
 
 logger = logging.getLogger(__name__)
@@ -49,12 +51,12 @@ logger = logging.getLogger(__name__)
     LINK_LABEL,
     EDIT_LABEL_TEXT,
     SET_NOTICE_TEXT,
-) = range(10)
+    BROADCAST_MSG,
+    BROADCAST_CONFIRM,
+    TEXT_INPUT,
+) = range(13)
 
-DEFAULT_NOTICE = (
-    "Complete the task(s) below and follow the instructions, then return here and tap "
-    "<b>✅ Verify &amp; Unlock</b>."
-)
+DEFAULT_NOTICE = TEXT_DEF_MAP["global_notice"].default
 
 
 def _bot_share_url(bot_username: str | None, slug: str) -> str:
@@ -75,7 +77,8 @@ def _admin_dashboard_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("📂 My Links", callback_data="admin:links"),
             ],
             [
-                InlineKeyboardButton("📝 Set Instructions Notice", callback_data="admin:notice"),
+                InlineKeyboardButton("📢 Broadcast", callback_data="admin:broadcast"),
+                InlineKeyboardButton("📝 Customize Texts", callback_data="admin:texts"),
             ],
         ]
     )
@@ -104,6 +107,24 @@ class BotHandlers:
         user = update.effective_user
         return user is not None and self.config.is_admin(user.id)
 
+    async def _track_user(self, update: Update) -> None:
+        user = update.effective_user
+        if user is None or user.is_bot:
+            return
+        try:
+            await self.storage.upsert_user(
+                user_id=user.id,
+                username=user.username,
+                first_name=user.first_name or "",
+            )
+        except Exception:
+            logger.exception("Failed to upsert user %s", user.id)
+
+    async def _get_text(self, key: str, **values: object) -> str:
+        field_def = TEXT_DEF_MAP[key]
+        raw = await self.storage.get_setting(key, field_def.default)
+        return render_template(raw, escape_html_values=field_def.is_html, **values)
+
     async def _send_admin_dashboard(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE, edit: bool = False
     ) -> None:
@@ -114,6 +135,7 @@ class BotHandlers:
             f"• Active Tasks: <b>{stats['tasks_enabled']}</b> / {stats['tasks_total']}\n"
             f"• Custom Links: <b>{stats['links_total']}</b>\n"
             f"• Total Unlocks: <b>{stats['total_unlocks']}</b>\n"
+            f"• Users: <b>{stats.get('users_active', 0)}</b> active / {stats.get('users_total', 0)} total\n"
             f"• Storage: <code>{self.storage.backend_name}</code>\n\n"
             "💡 <b>Quick Tip:</b> Send any link directly to me "
             "(e.g. <code>youtube.com</code> or <code>Here YouTube | youtube.com</code>) "
@@ -142,18 +164,21 @@ class BotHandlers:
     ) -> tuple[str, InlineKeyboardMarkup]:
         tasks = await self.storage.list_tasks(enabled_only=True)
         if not tasks:
-            text = (
-                f"🔓 <b>{html.escape(link.label)}</b>\n\n"
-                "Tap the button below to open your link:"
+            text = await self._get_text(
+                "unlocked_text", label=link.label, url=link.destination_url
             )
+            btn_label = await self._get_text("unlocked_button_text", label=link.label)
             kb = InlineKeyboardMarkup(
-                [[InlineKeyboardButton(f"🔗 {link.label}", url=link.destination_url)]]
+                [[InlineKeyboardButton(btn_label, url=link.destination_url)]]
             )
             return text, kb
 
-        notice = await self.storage.get_setting("global_notice", DEFAULT_NOTICE)
+        locked_title = await self._get_text("locked_title", label=link.label)
+        notice = await self._get_text("global_notice", label=link.label)
+        verify_label = await self._get_text("verify_button_text")
+
         lines = [
-            f"🔒 <b>{html.escape(link.label)}</b>",
+            locked_title,
             "",
             notice,
             "",
@@ -183,7 +208,7 @@ class BotHandlers:
             buttons.append([InlineKeyboardButton(f"{idx}. {task.title}", url=btn_url)])
 
         buttons.append(
-            [InlineKeyboardButton("✅ Verify & Unlock", callback_data=f"verify:{link.slug}")]
+            [InlineKeyboardButton(verify_label, callback_data=f"verify:{link.slug}")]
         )
         return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
@@ -192,14 +217,16 @@ class BotHandlers:
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_message or not update.effective_user:
             return
+        await self._track_user(update)
 
         args = context.args or []
         if args:
             slug = args[0].strip()
             link = await self.storage.get_link(slug)
             if link is None:
+                invalid_text = await self._get_text("invalid_link_text")
                 await update.effective_message.reply_text(
-                    "❌ This link is invalid or has been deleted."
+                    invalid_text, parse_mode=ParseMode.HTML
                 )
                 return
 
@@ -215,14 +242,19 @@ class BotHandlers:
         if self._is_admin(update):
             await self._send_admin_dashboard(update, context)
         else:
+            name = update.effective_user.first_name or "there"
+            welcome_text = await self._get_text("welcome_text", name=name)
             await update.effective_message.reply_text(
-                "👋 Welcome!\n\n"
-                "Open a shared task link to unlock its destination link."
+                welcome_text,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
 
     async def cmd_help(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not update.effective_message:
+        if not update.effective_message or not update.effective_user:
             return
+        await self._track_user(update)
+
         if self._is_admin(update):
             await update.effective_message.reply_text(
                 "📖 <b>Admin Commands</b>\n\n"
@@ -231,17 +263,21 @@ class BotHandlers:
                 "• /tasks — Manage / enable / delete tasks\n"
                 "• /newlink — Step-by-step custom link generator\n"
                 "• /links — View recent custom links\n"
-                "• /setnotice — Set custom instructions shown to users\n"
+                "• /broadcast — Send a message/media to all bot users\n"
+                "• /texts — Customize all bot texts &amp; buttons\n"
+                "• /setnotice — Quick-edit tasks instruction notice\n"
                 "• /cancel — Cancel current step\n\n"
                 "💡 Or simply send a link like <code>youtube.com</code> or "
                 "<code>Here YouTube | https://youtube.com</code> directly!",
                 parse_mode=ParseMode.HTML,
             )
         else:
+            name = update.effective_user.first_name or "there"
+            help_text = await self._get_text("help_text", name=name)
             await update.effective_message.reply_text(
-                "Click a shared bot link, complete the listed tasks, and tap "
-                "<b>✅ Verify &amp; Unlock</b> to receive your link.",
+                help_text,
                 parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
 
     async def cmd_admin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -249,6 +285,7 @@ class BotHandlers:
             if update.effective_message:
                 await update.effective_message.reply_text("⛔ Admin only command.")
             return
+        await self._track_user(update)
         await self._send_admin_dashboard(update, context)
 
     # ---------- Verification Callback ----------
@@ -257,6 +294,7 @@ class BotHandlers:
         query = update.callback_query
         if not query or not update.effective_user:
             return
+        await self._track_user(update)
 
         data = query.data or ""
         slug = data.split(":", 1)[1] if ":" in data else ""
@@ -267,6 +305,12 @@ class BotHandlers:
 
         tasks = await self.storage.list_tasks(enabled_only=True)
         user_id = update.effective_user.id
+
+        not_opened_text = await self._get_text("not_opened_text")
+        wait_more_tpl = await self.storage.get_setting(
+            "wait_more_text", TEXT_DEF_MAP["wait_more_text"].default
+        )
+        not_joined_text = await self._get_text("not_joined_text")
 
         results = []
         for task in tasks:
@@ -279,11 +323,16 @@ class BotHandlers:
                         task=task,
                         member_status=member.status,
                         is_restricted_member=bool(getattr(member, "is_member", False)),
+                        not_joined_text=not_joined_text,
                     )
                 except TelegramError as exc:
                     msg = str(exc).lower()
                     if "user not found" in msg or "participant_id_invalid" in msg:
-                        res = evaluate_channel_task(task=task, member_status="left")
+                        res = evaluate_channel_task(
+                            task=task,
+                            member_status="left",
+                            not_joined_text=not_joined_text,
+                        )
                     else:
                         logger.warning("getChatMember failed for %s: %s", task.chat_id, exc)
                         res = evaluate_channel_task(
@@ -299,12 +348,15 @@ class BotHandlers:
                     task=task,
                     click_record=click_rec,
                     require_redirect_click=self.config.has_public_redirect,
+                    not_opened_text=not_opened_text,
+                    wait_more_template=wait_more_tpl,
                 )
             results.append(res)
 
         failed = [r for r in results if not r.passed]
         if failed:
-            alert_lines = ["⚠️ Complete all tasks first:\n"]
+            fail_header = await self._get_text("verify_fail_header")
+            alert_lines = [f"{fail_header}\n"]
             for r in results:
                 icon = "✅" if r.passed else "❌"
                 suffix = "" if r.passed else f" — {r.reason}"
@@ -314,15 +366,14 @@ class BotHandlers:
             return
 
         await self.storage.increment_unlock_count(slug)
-        await query.answer("✅ Verified! Link unlocked.", show_alert=False)
+        await query.answer("✅ Verified!", show_alert=False)
 
-        unlocked_text = (
-            f"🔓 <b>Unlocked: {html.escape(link.label)}</b>\n\n"
-            "✅ All tasks completed!\n"
-            f"🔗 Tap below or open: {html.escape(link.destination_url)}"
+        unlocked_text = await self._get_text(
+            "unlocked_text", label=link.label, url=link.destination_url
         )
+        unlocked_btn_label = await self._get_text("unlocked_button_text", label=link.label)
         unlocked_kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton(f"🔗 {link.label}", url=link.destination_url)]]
+            [[InlineKeyboardButton(unlocked_btn_label, url=link.destination_url)]]
         )
         await query.edit_message_text(
             text=unlocked_text,
@@ -468,6 +519,72 @@ class BotHandlers:
                 link_preview_options=LinkPreviewOptions(is_disabled=True),
             )
 
+    async def _render_texts_menu(self) -> tuple[str, InlineKeyboardMarkup]:
+        lines = [
+            "📝 <b>Customize Bot Texts</b>",
+            "",
+            "Tap any item below to view, edit, or reset it to default:",
+        ]
+        rows: list[list[InlineKeyboardButton]] = []
+        row: list[InlineKeyboardButton] = []
+        for field_def in TEXT_DEFINITIONS:
+            stored = await self.storage.get_setting(field_def.key, "")
+            badge = "✏️" if stored else "•"
+            row.append(
+                InlineKeyboardButton(
+                    f"{badge} {field_def.title}", callback_data=f"textview:{field_def.key}"
+                )
+            )
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([InlineKeyboardButton("⬅️ Back", callback_data="admin:home")])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+    async def _render_text_detail(self, key: str) -> tuple[str, InlineKeyboardMarkup]:
+        field_def = TEXT_DEF_MAP[key]
+        current = await self.storage.get_setting(key, field_def.default)
+        is_custom = (await self.storage.get_setting(key, "")) != ""
+        placeholders = (
+            ", ".join(f"<code>{p}</code>" for p in field_def.placeholders)
+            if field_def.placeholders
+            else "<i>None</i>"
+        )
+        status = "Custom" if is_custom else "Default"
+        preview = current if field_def.is_html else html.escape(current)
+        text = (
+            f"📝 <b>{html.escape(field_def.title)}</b> (<code>{status}</code>)\n"
+            f"<i>{html.escape(field_def.description)}</i>\n\n"
+            f"<b>Placeholders:</b> {placeholders}\n\n"
+            f"<b>Current Text:</b>\n{preview}"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✏️ Edit Text", callback_data=f"textedit:{key}"),
+                    InlineKeyboardButton("🔄 Reset Default", callback_data=f"textreset:{key}"),
+                ],
+                [InlineKeyboardButton("⬅️ Back to Texts", callback_data="admin:texts")],
+            ]
+        )
+        return text, kb
+
+    async def cmd_texts(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not self._is_admin(update):
+            if update.effective_message:
+                await update.effective_message.reply_text("⛔ Admin only command.")
+            return
+        text, kb = await self._render_texts_menu()
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                text=text,
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+
     async def cb_admin_actions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
         if not query or not update.effective_user:
@@ -491,6 +608,37 @@ class BotHandlers:
             )
         elif data == "admin:links":
             text, kb = await self._render_links_text_and_kb(context.bot.username)
+            await query.edit_message_text(
+                text=text,
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        elif data == "admin:texts":
+            text, kb = await self._render_texts_menu()
+            await query.edit_message_text(
+                text=text,
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        elif data.startswith("textview:"):
+            key = data.split(":", 1)[1]
+            if key not in TEXT_DEF_MAP:
+                return
+            text, kb = await self._render_text_detail(key)
+            await query.edit_message_text(
+                text=text,
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
+        elif data.startswith("textreset:"):
+            key = data.split(":", 1)[1]
+            if key not in TEXT_DEF_MAP:
+                return
+            await self.storage.delete_setting(key)
+            text, kb = await self._render_text_detail(key)
             await query.edit_message_text(
                 text=text,
                 reply_markup=kb,
@@ -957,12 +1105,211 @@ class BotHandlers:
     async def setnotice_save(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
         if not update.effective_message:
             return ConversationHandler.END
-        notice = html.escape((update.effective_message.text or "").strip())
-        if not notice:
+        raw_text = (update.effective_message.text or "").strip()
+        if not raw_text:
             await update.effective_message.reply_text("Notice cannot be empty.")
             return SET_NOTICE_TEXT
+        notice = update.effective_message.text_html or html.escape(raw_text)
         await self.storage.set_setting("global_notice", notice)
         await update.effective_message.reply_text("✅ Instructions notice updated!")
+        return ConversationHandler.END
+
+    # ---------- Conversation: Edit Custom Text ----------
+
+    async def textedit_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        query = update.callback_query
+        if not query or not self._is_admin(update):
+            return ConversationHandler.END
+        await query.answer()
+        key = (query.data or "").split(":", 1)[1]
+        field_def = TEXT_DEF_MAP.get(key)
+        if field_def is None:
+            return ConversationHandler.END
+
+        context.user_data["edit_text_key"] = key
+        placeholders = (
+            ", ".join(f"<code>{p}</code>" for p in field_def.placeholders)
+            if field_def.placeholders
+            else "<i>None</i>"
+        )
+        fmt_hint = (
+            "You can use Telegram bold/italic/code formatting."
+            if field_def.is_html
+            else "Plain text only (used inside buttons or alerts)."
+        )
+        await query.message.reply_text(
+            f"✏️ <b>Editing: {html.escape(field_def.title)}</b>\n"
+            f"Placeholders: {placeholders}\n"
+            f"<i>{fmt_hint}</i>\n\n"
+            "Send the new text now, or /cancel to abort:",
+            parse_mode=ParseMode.HTML,
+        )
+        return TEXT_INPUT
+
+    async def textedit_save(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        if not update.effective_message:
+            return ConversationHandler.END
+        key = context.user_data.pop("edit_text_key", "")
+        field_def = TEXT_DEF_MAP.get(key)
+        if field_def is None:
+            await update.effective_message.reply_text("❌ Unknown text field.")
+            return ConversationHandler.END
+
+        raw = (update.effective_message.text or "").strip()
+        if not raw:
+            context.user_data["edit_text_key"] = key
+            await update.effective_message.reply_text("Text cannot be empty. Send again or /cancel:")
+            return TEXT_INPUT
+
+        value = (
+            (update.effective_message.text_html or html.escape(raw))
+            if field_def.is_html
+            else raw
+        )
+        await self.storage.set_setting(key, value)
+        text, kb = await self._render_text_detail(key)
+        await update.effective_message.reply_text(
+            f"✅ Updated <b>{html.escape(field_def.title)}</b>!\n\n{text}",
+            reply_markup=kb,
+            parse_mode=ParseMode.HTML,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        return ConversationHandler.END
+
+    # ---------- Conversation: Broadcast (/broadcast) ----------
+
+    async def broadcast_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        if not self._is_admin(update):
+            if update.effective_message:
+                await update.effective_message.reply_text("⛔ Admin only command.")
+            return ConversationHandler.END
+
+        user_ids = await self.storage.list_active_user_ids()
+        if not user_ids:
+            msg = "📢 No active users recorded yet. Users are added automatically when they open the bot."
+            if update.callback_query:
+                await update.callback_query.answer()
+                await update.callback_query.message.reply_text(msg)
+            elif update.effective_message:
+                await update.effective_message.reply_text(msg)
+            return ConversationHandler.END
+
+        prompt = (
+            f"📢 <b>Broadcast Message</b>\n\n"
+            f"Active recipients: <b>{len(user_ids)}</b>\n"
+            "Send the message you want to broadcast (text, photo, video, document, or sticker).\n\n"
+            "Send /cancel to abort."
+        )
+        if update.callback_query:
+            await update.callback_query.answer()
+            await update.callback_query.message.reply_text(prompt, parse_mode=ParseMode.HTML)
+        elif update.effective_message:
+            await update.effective_message.reply_text(prompt, parse_mode=ParseMode.HTML)
+        return BROADCAST_MSG
+
+    async def broadcast_receive(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        if not update.effective_message or not update.effective_chat:
+            return ConversationHandler.END
+
+        user_ids = await self.storage.list_active_user_ids()
+        context.user_data["broadcast_src_chat_id"] = update.effective_chat.id
+        context.user_data["broadcast_src_msg_id"] = update.effective_message.message_id
+
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        f"✅ Send to {len(user_ids)} Users", callback_data="bcast:confirm"
+                    )
+                ],
+                [InlineKeyboardButton("❌ Cancel", callback_data="bcast:cancel")],
+            ]
+        )
+        await update.effective_message.reply_text(
+            f"📣 Ready to broadcast this message to <b>{len(user_ids)}</b> active user(s)?",
+            reply_markup=kb,
+            parse_mode=ParseMode.HTML,
+        )
+        return BROADCAST_CONFIRM
+
+    async def broadcast_confirm(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+        query = update.callback_query
+        if not query:
+            return ConversationHandler.END
+        await query.answer()
+
+        if query.data == "bcast:cancel":
+            context.user_data.pop("broadcast_src_chat_id", None)
+            context.user_data.pop("broadcast_src_msg_id", None)
+            await query.edit_message_text("❌ Broadcast cancelled.")
+            return ConversationHandler.END
+
+        src_chat_id = context.user_data.pop("broadcast_src_chat_id", None)
+        src_msg_id = context.user_data.pop("broadcast_src_msg_id", None)
+        if not src_chat_id or not src_msg_id:
+            await query.edit_message_text("❌ Broadcast message expired. Run /broadcast again.")
+            return ConversationHandler.END
+
+        user_ids = await self.storage.list_active_user_ids()
+        total = len(user_ids)
+        delivered = 0
+        blocked = 0
+        failed = 0
+
+        await query.edit_message_text(f"⏳ Broadcasting to <b>{total}</b> user(s)...", parse_mode=ParseMode.HTML)
+
+        for idx, uid in enumerate(user_ids, start=1):
+            try:
+                await context.bot.copy_message(
+                    chat_id=uid,
+                    from_chat_id=src_chat_id,
+                    message_id=src_msg_id,
+                )
+                delivered += 1
+            except RetryAfter as exc:
+                await asyncio.sleep(float(exc.retry_after) + 0.5)
+                try:
+                    await context.bot.copy_message(
+                        chat_id=uid,
+                        from_chat_id=src_chat_id,
+                        message_id=src_msg_id,
+                    )
+                    delivered += 1
+                except Forbidden:
+                    await self.storage.mark_user_blocked(uid, True)
+                    blocked += 1
+                except TelegramError:
+                    failed += 1
+            except Forbidden:
+                await self.storage.mark_user_blocked(uid, True)
+                blocked += 1
+            except TelegramError as exc:
+                msg = str(exc).lower()
+                if "chat not found" in msg or "user is deactivated" in msg or "blocked" in msg:
+                    await self.storage.mark_user_blocked(uid, True)
+                    blocked += 1
+                else:
+                    logger.warning("Broadcast error for user %s: %s", uid, exc)
+                    failed += 1
+
+            if idx % 25 == 0 and idx < total:
+                try:
+                    await query.edit_message_text(
+                        f"⏳ Broadcasting... {idx}/{total} (✅ {delivered}, 🚫 {blocked}, ❌ {failed})"
+                    )
+                except TelegramError:
+                    pass
+
+            await asyncio.sleep(0.05)
+
+        await query.edit_message_text(
+            "✅ <b>Broadcast Complete!</b>\n\n"
+            f"• Total Targeted: <b>{total}</b>\n"
+            f"• Delivered: <b>{delivered}</b>\n"
+            f"• Blocked / Deactivated: <b>{blocked}</b>\n"
+            f"• Other Errors: <b>{failed}</b>",
+            parse_mode=ParseMode.HTML,
+        )
         return ConversationHandler.END
 
     async def conv_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -1053,23 +1400,56 @@ def register_handlers(
         per_message=False,
     )
 
+    textedit_conv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(handlers.textedit_start, pattern=r"^textedit:")],
+        states={
+            TEXT_INPUT: [
+                MessageHandler(filters.TEXT & ~filters.COMMAND, handlers.textedit_save)
+            ]
+        },
+        fallbacks=[CommandHandler("cancel", handlers.conv_cancel)],
+        per_message=False,
+    )
+
+    broadcast_conv = ConversationHandler(
+        entry_points=[
+            CommandHandler("broadcast", handlers.broadcast_start),
+            CallbackQueryHandler(handlers.broadcast_start, pattern=r"^admin:broadcast$"),
+        ],
+        states={
+            BROADCAST_MSG: [
+                MessageHandler(~filters.COMMAND, handlers.broadcast_receive)
+            ],
+            BROADCAST_CONFIRM: [
+                CallbackQueryHandler(
+                    handlers.broadcast_confirm, pattern=r"^bcast:(confirm|cancel)$"
+                )
+            ],
+        },
+        fallbacks=[CommandHandler("cancel", handlers.conv_cancel)],
+        per_message=False,
+    )
+
     # Order matters: Conversations first, then commands, callbacks, and quick URL text handler.
     ptb_app.add_handler(addtask_conv)
     ptb_app.add_handler(newlink_conv)
     ptb_app.add_handler(editlabel_conv)
     ptb_app.add_handler(setnotice_conv)
+    ptb_app.add_handler(textedit_conv)
+    ptb_app.add_handler(broadcast_conv)
 
     ptb_app.add_handler(CommandHandler("start", handlers.cmd_start))
     ptb_app.add_handler(CommandHandler("help", handlers.cmd_help))
     ptb_app.add_handler(CommandHandler("admin", handlers.cmd_admin))
     ptb_app.add_handler(CommandHandler("tasks", handlers.cmd_tasks))
     ptb_app.add_handler(CommandHandler("links", handlers.cmd_links))
+    ptb_app.add_handler(CommandHandler("texts", handlers.cmd_texts))
 
     ptb_app.add_handler(CallbackQueryHandler(handlers.cb_verify, pattern=r"^verify:"))
     ptb_app.add_handler(
         CallbackQueryHandler(
             handlers.cb_admin_actions,
-            pattern=r"^(admin:(home|tasks|links)|toggletask:|deltask:|dellink:|preview:)",
+            pattern=r"^(admin:(home|tasks|links|texts)|textview:|textreset:|toggletask:|deltask:|dellink:|preview:)",
         )
     )
 

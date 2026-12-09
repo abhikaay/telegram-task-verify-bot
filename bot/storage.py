@@ -47,6 +47,14 @@ class StorageBackend(Protocol):
 
     async def get_setting(self, key: str, default: str = "") -> str: ...
     async def set_setting(self, key: str, value: str) -> None: ...
+    async def delete_setting(self, key: str) -> bool: ...
+
+    async def upsert_user(
+        self, user_id: int, username: str | None, first_name: str
+    ) -> None: ...
+    async def list_active_user_ids(self) -> list[int]: ...
+    async def mark_user_blocked(self, user_id: int, blocked: bool = True) -> None: ...
+
     async def get_stats(self) -> dict[str, int]: ...
 
 
@@ -121,6 +129,14 @@ class SQLiteStorage:
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT NOT NULL DEFAULT '',
+                    is_blocked INTEGER NOT NULL DEFAULT 0,
+                    joined_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
                 );
                 """
             )
@@ -448,6 +464,63 @@ class SQLiteStorage:
 
         await asyncio.to_thread(_run)
 
+    async def delete_setting(self, key: str) -> bool:
+        def _run() -> bool:
+            with self._lock:
+                conn = self._get_conn()
+                cur = conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+                conn.commit()
+                return cur.rowcount > 0
+
+        return await asyncio.to_thread(_run)
+
+    async def upsert_user(
+        self, user_id: int, username: str | None, first_name: str
+    ) -> None:
+        def _run() -> None:
+            with self._lock:
+                conn = self._get_conn()
+                now_iso = _dt_to_iso(utcnow())
+                conn.execute(
+                    """
+                    INSERT INTO users (user_id, username, first_name, is_blocked, joined_at, last_seen_at)
+                    VALUES (?, ?, ?, 0, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        username = excluded.username,
+                        first_name = excluded.first_name,
+                        is_blocked = 0,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (user_id, username, first_name, now_iso, now_iso),
+                )
+                conn.commit()
+
+        await asyncio.to_thread(_run)
+
+    async def list_active_user_ids(self) -> list[int]:
+        def _run() -> list[int]:
+            with self._lock:
+                rows = (
+                    self._get_conn()
+                    .execute("SELECT user_id FROM users WHERE is_blocked = 0 ORDER BY joined_at ASC")
+                    .fetchall()
+                )
+                return [int(r["user_id"]) for r in rows]
+
+        return await asyncio.to_thread(_run)
+
+    async def mark_user_blocked(self, user_id: int, blocked: bool = True) -> None:
+        def _run() -> None:
+            with self._lock:
+                conn = self._get_conn()
+                conn.execute(
+                    "UPDATE users SET is_blocked = ? WHERE user_id = ?",
+                    (1 if blocked else 0, user_id),
+                )
+                conn.commit()
+
+        await asyncio.to_thread(_run)
+
     async def get_stats(self) -> dict[str, int]:
         def _run() -> dict[str, int]:
             with self._lock:
@@ -460,11 +533,17 @@ class SQLiteStorage:
                 total_unlocks = int(
                     conn.execute("SELECT COALESCE(SUM(unlock_count), 0) FROM links").fetchone()[0]
                 )
+                users_total = int(conn.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+                users_active = int(
+                    conn.execute("SELECT COUNT(*) FROM users WHERE is_blocked = 0").fetchone()[0]
+                )
                 return {
                     "tasks_total": tasks_total,
                     "tasks_enabled": tasks_enabled,
                     "links_total": links_total,
                     "total_unlocks": total_unlocks,
+                    "users_total": users_total,
+                    "users_active": users_active,
                 }
 
         return await asyncio.to_thread(_run)
@@ -491,6 +570,7 @@ class MongoStorage:
         self._links = self._db["links"]
         self._clicks = self._db["clicks"]
         self._settings = self._db["settings"]
+        self._users = self._db["users"]
 
     def _init_sync(self) -> None:
         self._client.admin.command("ping")
@@ -504,6 +584,8 @@ class MongoStorage:
             unique=True,
         )
         self._settings.create_index([("key", self._asc)], unique=True)
+        self._users.create_index([("user_id", self._asc)], unique=True)
+        self._users.create_index([("is_blocked", self._asc), ("joined_at", self._asc)])
 
     async def init(self) -> None:
         await asyncio.to_thread(self._init_sync)
@@ -748,6 +830,55 @@ class MongoStorage:
 
         await asyncio.to_thread(_run)
 
+    async def delete_setting(self, key: str) -> bool:
+        def _run() -> bool:
+            res = self._settings.delete_one({"key": key})
+            return res.deleted_count > 0
+
+        return await asyncio.to_thread(_run)
+
+    async def upsert_user(
+        self, user_id: int, username: str | None, first_name: str
+    ) -> None:
+        def _run() -> None:
+            now = utcnow()
+            self._users.update_one(
+                {"user_id": user_id},
+                {
+                    "$set": {
+                        "username": username,
+                        "first_name": first_name,
+                        "is_blocked": False,
+                        "last_seen_at": now,
+                    },
+                    "$setOnInsert": {
+                        "user_id": user_id,
+                        "joined_at": now,
+                    },
+                },
+                upsert=True,
+            )
+
+        await asyncio.to_thread(_run)
+
+    async def list_active_user_ids(self) -> list[int]:
+        def _run() -> list[int]:
+            cursor = self._users.find(
+                {"is_blocked": {"$ne": True}}, {"user_id": 1, "_id": 0}
+            ).sort([("joined_at", self._asc)])
+            return [int(d["user_id"]) for d in cursor]
+
+        return await asyncio.to_thread(_run)
+
+    async def mark_user_blocked(self, user_id: int, blocked: bool = True) -> None:
+        def _run() -> None:
+            self._users.update_one(
+                {"user_id": user_id},
+                {"$set": {"is_blocked": blocked}},
+            )
+
+        await asyncio.to_thread(_run)
+
     async def get_stats(self) -> dict[str, int]:
         def _run() -> dict[str, int]:
             tasks_total = self._tasks.count_documents({})
@@ -759,11 +890,15 @@ class MongoStorage:
                 )
             )
             total_unlocks = int(agg[0]["total"]) if agg else 0
+            users_total = self._users.count_documents({})
+            users_active = self._users.count_documents({"is_blocked": {"$ne": True}})
             return {
                 "tasks_total": tasks_total,
                 "tasks_enabled": tasks_enabled,
                 "links_total": links_total,
                 "total_unlocks": total_unlocks,
+                "users_total": users_total,
+                "users_active": users_active,
             }
 
         return await asyncio.to_thread(_run)
