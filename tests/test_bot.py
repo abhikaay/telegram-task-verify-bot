@@ -174,6 +174,57 @@ class TestVerificationAndSQLiteStorage(unittest.IsolatedAsyncioTestCase):
             evaluate_channel_task(ch_task, "restricted", is_restricted_member=True).passed
         )
 
+    async def test_user_tracking_and_text_customization(self) -> None:
+        from bot.texts import TEXT_DEF_MAP, render_template
+
+        await self.storage.upsert_user(101, "alice", "Alice")
+        await self.storage.upsert_user(102, None, "Bob")
+        await self.storage.mark_user_blocked(102, True)
+
+        active_ids = await self.storage.list_active_user_ids()
+        self.assertEqual(active_ids, [101])
+        stats = await self.storage.get_stats()
+        self.assertEqual(stats["users_total"], 2)
+        self.assertEqual(stats["users_active"], 1)
+
+        # Returning user clears blocked flag
+        await self.storage.upsert_user(102, "bob_new", "Bob")
+        self.assertEqual(await self.storage.list_active_user_ids(), [101, 102])
+
+        # Text customization & reset
+        await self.storage.set_setting("welcome_text", "Hi {name} {unknown}!")
+        custom_welcome = await self.storage.get_setting("welcome_text", "")
+        rendered = render_template(
+            custom_welcome, escape_html_values=True, name="A & B"
+        )
+        self.assertEqual(rendered, "Hi A &amp; B {unknown}!")
+
+        deleted = await self.storage.delete_setting("welcome_text")
+        self.assertTrue(deleted)
+        self.assertEqual(
+            await self.storage.get_setting(
+                "welcome_text", TEXT_DEF_MAP["welcome_text"].default
+            ),
+            TEXT_DEF_MAP["welcome_text"].default,
+        )
+
+        # Custom error messages in verifier
+        task = TaskItem(
+            task_id="t_custom",
+            task_type="link",
+            title="Sponsor",
+            url="https://example.com",
+            instruction="Visit",
+            wait_seconds=10,
+        )
+        res = evaluate_link_task(
+            task,
+            None,
+            require_redirect_click=True,
+            not_opened_text="Pehle link kholo!",
+        )
+        self.assertEqual(res.reason, "Pehle link kholo!")
+
 
 if __name__ == "__main__":
     unittest.main()
