@@ -50,10 +50,10 @@ def create_web_app(
             }
         )
 
-    async def handle_go_head(_request: web.Request) -> web.Response:
-        return web.Response(status=200)
-
     async def handle_go(request: web.Request) -> web.Response:
+        if request.method == "HEAD":
+            return web.Response(status=200)
+
         token = request.match_info.get("token", "").strip()
         if not token:
             return web.Response(status=404, text="Missing link token.")
@@ -118,7 +118,6 @@ def create_web_app(
 
     app.router.add_get("/", handle_health)
     app.router.add_get("/health", handle_health)
-    app.router.add_route("HEAD", "/go/{token}", handle_go_head)
     app.router.add_get("/go/{token}", handle_go)
     app.router.add_post("/webhook", handle_webhook)
     return app
